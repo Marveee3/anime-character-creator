@@ -453,6 +453,11 @@
     if (token !== current.renderToken) return false;
     const w = Math.round(STAGE_BASE.w * scale), h = Math.round(STAGE_BASE.h * scale);
     if (stage.width !== w || stage.height !== h) { stage.width = w; stage.height = h; }
+    // Смена width/height сбрасывает состояние контекста, поэтому фильтрация
+    // выставляется после ресайза и перед циклом отрисовки — при каждом вызове
+    // render(). Без этого scale>1 растягивал спрайты со сглаживанием 'low' (мыло).
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
     ctx.clearRect(0, 0, w, h);
     for (let i = 0; i < layers.length; i++) if (images[i]) drawSprite(ctx, images[i], layers[i].box, w, h, scale);
     return true;
