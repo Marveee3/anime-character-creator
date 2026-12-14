@@ -14,6 +14,7 @@
   var userMuted = false;      // выбор пользователя (хранится в прогрессе)
   var platformMuted = false;  // SDK/платформа запретила звук
   var adMuted = false;        // реклама/пауза сейчас активна
+  var focusMuted = false;     // окно игры не в фокусе (переключились на другое окно)
   var unlocked = false;
   var audioCtx = null;
   var masterGain = null;
@@ -71,7 +72,7 @@
   }
 
   function shouldPlay() {
-    return unlocked && !userMuted && !platformMuted && !adMuted;
+    return unlocked && !userMuted && !platformMuted && !adMuted && !focusMuted;
   }
 
   function clearFade() {
@@ -213,6 +214,14 @@
       else { // не снимаем adMuted, если это реальная пауза рекламы/SDK — GPBridge управляет
         if (!(window.GPBridge && GPBridge._adShowing)) { adMuted = false; syncMusic(); }
       }
+    });
+    // окно потеряло фокус (видимая вкладка, но игрок переключился на другое окно) —
+    // visibilitychange этого не ловит. Пауза с фейдом, позиция трека сохраняется,
+    // по возврату фокуса музыка продолжается с того же места.
+    window.addEventListener("blur", function () { focusMuted = true; syncMusic(); });
+    window.addEventListener("focus", function () {
+      focusMuted = false;
+      if (!(window.GPBridge && GPBridge._adShowing)) syncMusic();
     });
   }
 
