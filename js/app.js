@@ -5,6 +5,9 @@
   const $ = (sel) => document.querySelector(sel);
   const stage = $("#stage");
   const ctx = stage.getContext("2d");
+  // Базовый размер сцены UI (600x600). stage.width/height меняется только на
+  // время экспорта PNG (render(3)); превью всегда рисуются в базовом размере.
+  const STAGE_BASE = { w: stage.width, h: stage.height };
 
   const SLOT_PACKS = [
     { tag: "slots_3", n: 3 },
@@ -214,9 +217,9 @@
     const layers = collectLayers(cfg, ch.appearance || {}, ch.makerId);
     const images = await Promise.all(layers.map((l) => MakerLib.loadImage(l.url, true).catch(() => null)));
     const c = document.createElement("canvas");
-    c.width = stage.width; c.height = stage.height;
+    c.width = STAGE_BASE.w; c.height = STAGE_BASE.h; // превью всегда 600x600, даже во время экспорта
     const g = c.getContext("2d");
-    for (let i = 0; i < layers.length; i++) if (images[i]) drawSprite(g, images[i], layers[i].box, c.width, c.height);
+    for (let i = 0; i < layers.length; i++) if (images[i]) drawSprite(g, images[i], layers[i].box, c.width, c.height, 1);
     const url = c.toDataURL("image/webp", 0.85);
     ThumbCache.set(ch.id, url);
     return url;
@@ -432,20 +435,26 @@
   }
 
   // Cropped WebP sprites carry a box in 600x600 stage coordinates.
-  function drawSprite(g, img, box, w, h) {
+  // ЗАМЕНЕНО: box[i] * scale — координаты сцены 600x600, на канвасе 600*scale
+  // (по формуле box[i] * w/600 это то же самое, но scale задаётся явно).
+  function drawSprite(g, img, box, w, h, scale = 1) {
     if (!box) return g.drawImage(img, 0, 0, w, h);
-    g.drawImage(img, box[0] * w / 600, box[1] * h / 600, box[2] * w / 600, box[3] * h / 600);
+    g.drawImage(img, box[0] * scale, box[1] * scale, box[2] * scale, box[3] * scale);
   }
 
-  async function render() {
-    // Возвращает false, если кадр устарел: пока грузились слои, начался более
-    // новый render — рисовать будет он, toDataURL на таком кадре ждать нельзя.
+  async function render(scale = 1) {
+    // ЗАМЕНЕНО: параметр scale>1 увеличивает канвас (экспорт PNG 1800x1800);
+    // scale=1 — обычный рендер UI. Возвращает false, если кадр устарел: пока
+    // грузились слои, начался более новый render — рисовать будет он,
+    // toDataURL/toBlob на таком кадре ждать нельзя.
     const token = ++current.renderToken;
     const layers = collectLayers(current.config, current.state, current.makerId);
     const images = await Promise.all(layers.map((l) => MakerLib.loadImage(l.url, true).catch(() => null)));
     if (token !== current.renderToken) return false;
-    ctx.clearRect(0, 0, stage.width, stage.height);
-    for (let i = 0; i < layers.length; i++) if (images[i]) drawSprite(ctx, images[i], layers[i].box, stage.width, stage.height);
+    const w = Math.round(STAGE_BASE.w * scale), h = Math.round(STAGE_BASE.h * scale);
+    if (stage.width !== w || stage.height !== h) { stage.width = w; stage.height = h; }
+    ctx.clearRect(0, 0, w, h);
+    for (let i = 0; i < layers.length; i++) if (images[i]) drawSprite(ctx, images[i], layers[i].box, w, h, scale);
     return true;
   }
 
@@ -570,8 +579,14 @@
     selectPart(String(current.activePart));
     render();
   }
-  function downloadPng() {
+  async function downloadPng() {
+    // ЗАМЕНЕНО: экспорт в 3 раза больше сцены → PNG 1800x1800 вместо 600x600.
+    // render(3) крутим до фактической отрисовки (кадр мог перехватить более
+    // новый render), toBlob снимает готовый кадр, render(1) возвращает канвас UI.
+    let drawn = false;
+    while (!drawn) drawn = await render(3);
     stage.toBlob((blob) => {
+      render(1); // вернуть размер UI (не ждём: draw в одном тике, следующий кадр перекроет)
       if (!blob) return;
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
