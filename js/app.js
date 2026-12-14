@@ -29,7 +29,13 @@
   const ThumbCache = (() => {
     const KEY = "cc_thumbnails_v1";
     const MAX = 60; // ~30 слотов + запас; старые вытесняются по порядку записи
+    // Пустое/битое превью (белый квадрат от старого бага) — не показываем:
+    // dataURL реального персонажа на порядок больше, чем прозрачная заглушка.
+    // Такое значение отклоняется при чтении → карточка перерисуется лениво
+    // и перезапишет испорченную запись (самолечение без миграции ключа).
+    const MIN_CHARS = 2500;
     let map = null;
+    function valid(u) { return u && u.length >= MIN_CHARS ? u : null; }
     function load() {
       if (!map) { try { map = JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { map = {}; } }
       return map;
@@ -42,7 +48,8 @@
       catch (e) { console.warn("[thumbs] localStorage write failed:", e); }
     }
     return {
-      get(id) { return id ? (load()[id] || null) : null; },
+      get(id) { return id ? valid(load()[id]) : null; },
+      valid,
       set(id, url) { if (id && url) { load()[id] = url; persist(); } },
     };
   })();
@@ -149,10 +156,12 @@
 
       const prev = document.createElement("div");
       prev.className = "maker-card__preview";
-      const im = new Image();
-      im.onload = () => { prev.style.backgroundImage = `url("${im.src}")`; card.classList.remove("maker-card--loading"); };
-      im.onerror = () => card.classList.remove("maker-card--loading");
-      im.src = MakerLib.previewUrl(id);
+      // путь один для всех превью: loadImage даёт decode()+повтор при сбое,
+      // вместо голого new Image() без повтора и проверки декодирования
+      MakerLib.loadImage(MakerLib.previewUrl(id), false).then(
+        (im) => { prev.style.backgroundImage = `url("${im.src}")`; card.classList.remove("maker-card--loading"); },
+        () => card.classList.remove("maker-card--loading") // оставляем серую заглушку, не белый квадрат
+      );
       card.appendChild(prev);
 
       if (!unlocked) {
@@ -212,10 +221,13 @@
 
   // Отрисовка превью персонажа из WebP-слоёв, когда кэша нет (например,
   // персонаж пришёл из облака без thumbnail). Результат греет ThumbCache.
+  // Сбой загрузки слоя — throw: наблюдатель получит отказ и НЕ закэширует
+  // пустое превью (иначе белый квадрат жил бы в кэше вечно).
   async function renderThumb(ch) {
     const cfg = await MakerLib.loadConfig(ch.makerId); // кэшируется внутри MakerLib
     const layers = collectLayers(cfg, ch.appearance || {}, ch.makerId);
-    const images = await Promise.all(layers.map((l) => MakerLib.loadImage(l.url, true).catch(() => null)));
+    if (!layers.length) throw new Error("нет слоёв для превью");
+    const images = await Promise.all(layers.map((l) => MakerLib.loadImage(l.url, true)));
     const c = document.createElement("canvas");
     c.width = STAGE_BASE.w; c.height = STAGE_BASE.h; // превью всегда 600x600, даже во время экспорта
     const g = c.getContext("2d");
@@ -240,8 +252,9 @@
       card.className = "saved-card";
       const prev = document.createElement("div");
       prev.className = "saved-card__preview";
-      // сначала кэш cc_thumbnails_v1, fallback — старое поле записи (легаси)
-      const thumb = ThumbCache.get(ch.id) || ch.thumbnail;
+      // сначала кэш cc_thumbnails_v1, fallback — легаси-поле записи;
+      // valid() отбрасывает пустые/битые значения (см. ThumbCache)
+      const thumb = ThumbCache.get(ch.id) || ThumbCache.valid(ch.thumbnail);
       if (thumb) prev.style.backgroundImage = `url("${thumb}")`;
       else { card.classList.add("maker-card--loading"); card._char = ch; obs.observe(card); } // заглушка до ленивого рендера
       card.appendChild(prev);
@@ -303,7 +316,9 @@
     if (valid) applyAppearance(cfg, saved.appearance);
     renderPartTabs(cfg);
     selectPart(String(cfg.parts[0].pId));
-    await render();
+    const r = await render();
+    // первый кадр обязан отрисоваться — иначе уходим в хаб с тостом (enterCreator ловит throw)
+    if (r !== true) throw new Error("initial render failed");
   }
 
   async function preloadThumbs() {
@@ -443,13 +458,20 @@
   }
 
   async function render(scale = 1) {
-    // ЗАМЕНЕНО: параметр scale>1 увеличивает канвас (экспорт PNG 1800x1800);
-    // scale=1 — обычный рендер UI. Возвращает false, если кадр устарел: пока
-    // грузились слои, начался более новый render — рисовать будет он,
-    // toDataURL/toBlob на таком кадре ждать нельзя.
+    // true — кадр отрисован; false — устарел (перехвачен более новым render);
+    // "error" — слой не загрузился: канвас НЕ трогаем (остаётся предыдущий кадр),
+    // вызывающий не должен сохранять такой кадр как превью.
     const token = ++current.renderToken;
     const layers = collectLayers(current.config, current.state, current.makerId);
-    const images = await Promise.all(layers.map((l) => MakerLib.loadImage(l.url, true).catch(() => null)));
+    if (!layers.length) return "error"; // нечего рисовать — пустоту не сохраняем
+    let images;
+    try {
+      // без catch: сбой любого слоя = отказ кадра, а не молча пропущенный слой
+      images = await Promise.all(layers.map((l) => MakerLib.loadImage(l.url, true)));
+    } catch (e) {
+      console.warn("[render] слой не загрузился, канвас не очищен:", e);
+      return token === current.renderToken ? "error" : false;
+    }
     if (token !== current.renderToken) return false;
     const w = Math.round(STAGE_BASE.w * scale), h = Math.round(STAGE_BASE.h * scale);
     if (stage.width !== w || stage.height !== h) { stage.width = w; stage.height = h; }
@@ -471,11 +493,11 @@
   async function doSave() {
     // fullscreen-реклама — только между сессиями, показываем при выходе
     // toDataURL() строго после фактической отрисовки: render() мог вернуться без
-    // рисунка (перехвачен более новым вызовом — смена цвета во время сохранения),
-    // и белый квадрат уходил в превью. Крутим, пока кадр не отрисуется; canvas
-    // при этом всегда полон — clear+draw идут в одном тике.
-    let drawn = false;
-    while (!drawn) drawn = await render();
+    // рисунка (перехвачен более новым вызовом — смена цвета во время сохранения).
+    // "error" = слой не загрузился — не сохраняем пустое/частичное превью.
+    let res = false;
+    while (res === false) res = await render();
+    if (res !== true) { toast(T("toast.load_error")); return; }
     const thumb = stage.toDataURL("image/webp", 0.85);
     // thumbnail в запись не пишем ("" → null у новой записи) — единственный
     // источник base64 теперь ThumbCache; в облако и так не уходило (GPBridge режет
@@ -592,8 +614,9 @@
     const EXPORT_SCALE = 2;
     // render() крутим до фактической отрисовки (кадр мог перехватить более новый
     // render), toBlob снимает готовый кадр, render(1) возвращает канвас UI.
-    let drawn = false;
-    while (!drawn) drawn = await render(EXPORT_SCALE);
+    let res = false;
+    while (res === false) res = await render(EXPORT_SCALE);
+    if (res !== true) { toast(T("toast.load_error")); return; } // слой не загрузился — не экспортируем пустоту
     stage.toBlob((blob) => {
       render(1); // вернуть размер UI (не ждём: draw в одном тике, следующий кадр перекроет)
       if (!blob) return;

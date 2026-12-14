@@ -28,22 +28,37 @@
     const key = (anonymous ? "cors:" : "plain:") + url;
     if (imgCache.has(key)) return imgCache.get(key);
     // decode() вместо resolve в onload: файл загружен, но ещё не декодирован —
-    // drawImage()/toDataURL() отдавал белый квадрат. Reject уходит в .catch()
-    // рендера → слой пропускается, а не рисуется пустым.
+    // drawImage()/toDataURL() отдавал белый квадрат. Плюс: одна повторная
+    // попытка при временном сбое сети, а при окончательной ошибке промис
+    // удаляется из кэша — иначе отклонённый промис навсегда отравлял бы
+    // все следующие рендеры (слой молча пропускался → пустое превью).
     const p = new Promise((resolve, reject) => {
       const im = new Image();
       // для canvas нужен anonymous, для превью в <img> он мешает: CDN кэширует ответ без CORS
       if (anonymous) im.crossOrigin = "anonymous";
-      im.onload = () => resolve(im); // fallback, если decode() не поддерживается
-      im.onerror = () => reject(new Error("img load failed: " + url));
-      im.src = url;
-      if (typeof im.decode === "function") {
-        im.decode().then(
-          () => resolve(im),
-          // decode() отклоняет и битые файлы: если onload уже успел — картинка валидна
-          () => (im.complete && im.naturalWidth ? resolve(im) : reject(new Error("img decode failed: " + url)))
-        );
+      let attempt = 0, settled = false;
+      const ok = (img) => { if (!settled) { settled = true; resolve(img); } };
+      const fail = (why) => {
+        if (settled) return;
+        if (++attempt < 2) { setTimeout(tryLoad, 400); return; } // один повтор
+        settled = true;
+        imgCache.delete(key); // следующий вызов начнёт загрузку заново
+        reject(new Error(`img ${why}: ${url}`));
+      };
+      function tryLoad() {
+        im.onload = () => {
+          if (!im.naturalWidth || !im.naturalHeight) return fail("пустой размер");
+          if (typeof im.decode !== "function") return ok(im); // fallback без decode()
+          im.decode().then(
+            () => ok(im),
+            // decode() отклоняет и битые файлы: если onload уже успел — картинка валидна
+            () => (im.complete && im.naturalWidth ? ok(im) : fail("decode"))
+          );
+        };
+        im.onerror = () => fail("network");
+        im.src = url; // повторная установка src перезапускает загрузку
       }
+      tryLoad();
     });
     imgCache.set(key, p);
     return p;
