@@ -19,6 +19,31 @@
   let catalogCache = null;
   let makerStartedAt = 0; //ponytail: один таймер на сессию, без per-maker истории
 
+  // ===================== THUMB CACHE =====================
+  // base64-превью живут отдельным ключом cc_thumbnails_v1, а не в записи
+  // персонажа: запись в cc_characters_v1 остаётся лёгкой (в облако уходит только
+  // appearance — лимит 200 КБ), список рендерится из кэша без canvas.
+  const ThumbCache = (() => {
+    const KEY = "cc_thumbnails_v1";
+    const MAX = 60; // ~30 слотов + запас; старые вытесняются по порядку записи
+    let map = null;
+    function load() {
+      if (!map) { try { map = JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { map = {}; } }
+      return map;
+    }
+    function persist() {
+      const m = load();
+      const ids = Object.keys(m); // порядок вставки → вытесняем самые старые
+      for (const id of ids.slice(0, Math.max(0, ids.length - MAX))) delete m[id];
+      try { localStorage.setItem(KEY, JSON.stringify(m)); }
+      catch (e) { console.warn("[thumbs] localStorage write failed:", e); }
+    }
+    return {
+      get(id) { return id ? (load()[id] || null) : null; },
+      set(id, url) { if (id && url) { load()[id] = url; persist(); } },
+    };
+  })();
+
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // ===================== TOAST =====================
@@ -155,6 +180,48 @@
     }, (reason) => toast(T(reason === "not_watched" ? "toast.ad_not_watched" : "toast.ad_unavailable")));
   }
 
+  // Ленивый рендер превью: карточка без превью в кэше получает заглушку
+  // (класс .maker-card--loading переиспользует полоски из css/style.css —
+  // правок стилей не нужно) и рендерится canvas'ом только когда попадает
+  // в видимую область.
+  let thumbObserver = null;
+  function ensureThumbObserver() {
+    if (thumbObserver) return thumbObserver;
+    thumbObserver = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue;
+        const card = e.target;
+        thumbObserver.unobserve(card); // одноразово: пересборка карточки = новый observe
+        const ch = card._char;
+        if (!ch) continue;
+        const prev = card.querySelector(".saved-card__preview");
+        renderThumb(ch)
+          .then((url) => {
+            if (!card.isConnected) return; // карточку удалили, пока рисовали
+            if (url && prev) prev.style.backgroundImage = `url("${url}")`;
+          })
+          .catch(() => {}) // нет конфига/спрайтов — остаётся заглушка
+          .then(() => card.classList.remove("maker-card--loading"));
+      }
+    }, { rootMargin: "120px" }); // грузим чуть раньше появления
+    return thumbObserver;
+  }
+
+  // Отрисовка превью персонажа из WebP-слоёв, когда кэша нет (например,
+  // персонаж пришёл из облака без thumbnail). Результат греет ThumbCache.
+  async function renderThumb(ch) {
+    const cfg = await MakerLib.loadConfig(ch.makerId); // кэшируется внутри MakerLib
+    const layers = collectLayers(cfg, ch.appearance || {}, ch.makerId);
+    const images = await Promise.all(layers.map((l) => MakerLib.loadImage(l.url, true).catch(() => null)));
+    const c = document.createElement("canvas");
+    c.width = stage.width; c.height = stage.height;
+    const g = c.getContext("2d");
+    for (let i = 0; i < layers.length; i++) if (images[i]) drawSprite(g, images[i], layers[i].box, c.width, c.height);
+    const url = c.toDataURL("image/webp", 0.85);
+    ThumbCache.set(ch.id, url);
+    return url;
+  }
+
   function renderSaved() {
     const section = $("#saved-section");
     const grid = $("#saved-grid");
@@ -163,12 +230,17 @@
     section.hidden = false;
     $("#saved-count").textContent = "(" + chars.length + ")";
     grid.innerHTML = "";
+    if (thumbObserver) thumbObserver.disconnect(); // карточки старой пересборки уходят в null
+    const obs = ensureThumbObserver();
     for (const ch of chars) {
       const card = document.createElement("div");
       card.className = "saved-card";
       const prev = document.createElement("div");
       prev.className = "saved-card__preview";
-      if (ch.thumbnail) prev.style.backgroundImage = `url("${ch.thumbnail}")`;
+      // сначала кэш cc_thumbnails_v1, fallback — старое поле записи (легаси)
+      const thumb = ThumbCache.get(ch.id) || ch.thumbnail;
+      if (thumb) prev.style.backgroundImage = `url("${thumb}")`;
+      else { card.classList.add("maker-card--loading"); card._char = ch; obs.observe(card); } // заглушка до ленивого рендера
       card.appendChild(prev);
       const del = document.createElement("button");
       del.className = "saved-card__del";
@@ -218,8 +290,7 @@
   async function buildCreator(makerId, characterId) {
     $(".topbar__title").textContent = T("topbar.title");
     const cfg = await MakerLib.loadConfig(makerId);
-    const zmap = {};
-    for (const l of cfg.renderOrder_layers || []) zmap[l.layerId] = l.z;
+    const zmap = zmapOf(cfg); // был цикл по renderOrder_layers
     const byPart = new Map();
     for (const p of cfg.parts) byPart.set(String(p.pId), p);
     const saved = characterId ? CharacterStore.get(characterId) : null;
@@ -334,10 +405,18 @@
   }
 
   // ---------- композит ----------
-  function collectLayers() {
+  function zmapOf(cfg) {
+    const z = {};
+    for (const l of cfg.renderOrder_layers || []) z[l.layerId] = l.z;
+    return z;
+  }
+  // collectLayers(cfg, state, makerId) — параметры вместо замыкания на current,
+  // чтобы переиспользовать для ленивого превью в списке, где current не заполнен.
+  function collectLayers(cfg, state, makerId) {
+    const zmap = zmapOf(cfg);
     const out = [];
-    for (const part of current.config.parts) {
-      const sel = current.state[String(part.pId)];
+    for (const part of cfg.parts) {
+      const sel = state[String(part.pId)];
       if (!sel || sel.itmId == null) continue;
       const item = (part.items || []).find((i) => i.itmId === sel.itmId);
       if (!item || !item.layers) continue;
@@ -345,7 +424,7 @@
         const colors = layer.colors || {};
         const variant = colors[String(sel.cId)] || Object.values(colors)[0];
         if (!variant) continue;
-        out.push({ z: current.zmap[lid] != null ? current.zmap[lid] : 9999, url: MakerLib.spriteUrl(current.makerId, variant.local), box: variant.box || null });
+        out.push({ z: zmap[lid] != null ? zmap[lid] : 9999, url: MakerLib.spriteUrl(makerId, variant.local), box: variant.box || null });
       }
     }
     out.sort((a, b) => a.z - b.z);
@@ -359,12 +438,15 @@
   }
 
   async function render() {
+    // Возвращает false, если кадр устарел: пока грузились слои, начался более
+    // новый render — рисовать будет он, toDataURL на таком кадре ждать нельзя.
     const token = ++current.renderToken;
-    const layers = collectLayers();
+    const layers = collectLayers(current.config, current.state, current.makerId);
     const images = await Promise.all(layers.map((l) => MakerLib.loadImage(l.url, true).catch(() => null)));
-    if (token !== current.renderToken) return;
+    if (token !== current.renderToken) return false;
     ctx.clearRect(0, 0, stage.width, stage.height);
     for (let i = 0; i < layers.length; i++) if (images[i]) drawSprite(ctx, images[i], layers[i].box, stage.width, stage.height);
+    return true;
   }
 
   // ---------- сохранение (гейт слотов) ----------
@@ -374,9 +456,18 @@
   }
   async function doSave() {
     // fullscreen-реклама — только между сессиями, показываем при выходе
-    await render();
+    // toDataURL() строго после фактической отрисовки: render() мог вернуться без
+    // рисунка (перехвачен более новым вызовом — смена цвета во время сохранения),
+    // и белый квадрат уходил в превью. Крутим, пока кадр не отрисуется; canvas
+    // при этом всегда полон — clear+draw идут в одном тике.
+    let drawn = false;
+    while (!drawn) drawn = await render();
     const thumb = stage.toDataURL("image/webp", 0.85);
-    const saved = CharacterStore.save(current.makerId, current.state, thumb, "", current.characterId);
+    // thumbnail в запись не пишем ("" → null у новой записи) — единственный
+    // источник base64 теперь ThumbCache; в облако и так не уходило (GPBridge режет
+    // до appearance), дубликат в cc_characters_v1 больше не растёт.
+    const saved = CharacterStore.save(current.makerId, current.state, "", "", current.characterId);
+    ThumbCache.set(saved.id, thumb);
     current.characterId = saved.id;
     sfx("save");
     toast(T("toast.saved"));

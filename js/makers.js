@@ -27,13 +27,23 @@
   function loadImage(url, anonymous) {
     const key = (anonymous ? "cors:" : "plain:") + url;
     if (imgCache.has(key)) return imgCache.get(key);
+    // decode() вместо resolve в onload: файл загружен, но ещё не декодирован —
+    // drawImage()/toDataURL() отдавал белый квадрат. Reject уходит в .catch()
+    // рендера → слой пропускается, а не рисуется пустым.
     const p = new Promise((resolve, reject) => {
       const im = new Image();
       // для canvas нужен anonymous, для превью в <img> он мешает: CDN кэширует ответ без CORS
       if (anonymous) im.crossOrigin = "anonymous";
-      im.onload = () => resolve(im);
+      im.onload = () => resolve(im); // fallback, если decode() не поддерживается
       im.onerror = () => reject(new Error("img load failed: " + url));
       im.src = url;
+      if (typeof im.decode === "function") {
+        im.decode().then(
+          () => resolve(im),
+          // decode() отклоняет и битые файлы: если onload уже успел — картинка валидна
+          () => (im.complete && im.naturalWidth ? resolve(im) : reject(new Error("img decode failed: " + url)))
+        );
+      }
     });
     imgCache.set(key, p);
     return p;
