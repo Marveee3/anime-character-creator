@@ -606,27 +606,49 @@
     selectPart(String(current.activePart));
     render();
   }
+  let exporting = false; // защита от повторных нажатий во время экспорта
   async function downloadPng() {
-    // Экспорт ×2 → PNG 1200x1200. Все спрайты авторятся 1:1 с сценой 600
-    // (замер: пикселей источника на пиксель сцены — медиана 1.00, max 606px),
-    // поэтому ×3 растягивал их в 3 раза и блоки lossy-VP8 становились видимыми.
-    // ×2 — максимум без перегенерации ассетов в большем разрешении.
-    const EXPORT_SCALE = 2;
-    // render() крутим до фактической отрисовки (кадр мог перехватить более новый
-    // render), toBlob снимает готовый кадр, render(1) возвращает канвас UI.
-    let res = false;
-    while (res === false) res = await render(EXPORT_SCALE);
-    if (res !== true) { toast(T("toast.load_error")); return; } // слой не загрузился — не экспортируем пустоту
-    stage.toBlob((blob) => {
-      render(1); // вернуть размер UI (не ждём: draw в одном тике, следующий кадр перекроет)
-      if (!blob) return;
+    if (exporting) return false; // второе нажатие, пока идёт экспорт — игнорируем
+    exporting = true;
+    try {
+      // Экспорт ×2 → PNG 1200x1200 (спрайты авторятся 1:1 с сценой 600,
+      // ×3 растягивал lossy-VP8 до видимых блоков).
+      const EXPORT_SCALE = 2;
+      // render() крутим до фактической отрисовки (кадр мог перехватить более
+      // новый render от клика по свотчу) — иначе снимется не тот кадр.
+      let res = false;
+      while (res === false) res = await render(EXPORT_SCALE);
+      // слой не загрузился — не экспортируем пустоту, канвас не трогали
+      if (res !== true) { toast(T("toast.load_error")); return false; }
+
+      // toBlob оборачиваем в промис: ждём колбэк; синхронный бросок
+      // (SecurityError и т.п.) и пустой Blob превращаем в отказ, а не в молчание
+      const blob = await new Promise((resolve) => {
+        try { stage.toBlob(resolve, "image/png"); }
+        catch (e) { console.warn("[png] toBlob:", e); resolve(null); }
+      });
+
+      // снимок сделан — сразу возвращаем канвас в размер UI, не дожидаясь
+      // скачивания: восстановление не зависит от успеха загрузки файла
+      render(1);
+
+      if (!blob) { toast(T("toast.load_error")); return false; }
+      const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = "character.png";
+      a.style.display = "none";
+      document.body.appendChild(a); // часть браузеров не скачивает <a> вне DOM
       a.click();
-      URL.revokeObjectURL(a.href);
+      a.remove();
+      // НЕ отзываем сразу: мгновенный revokeObjectURL обрывает загрузку
+      // в Firefox/Safari — откладываем, браузер успевает забрать Blob.
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
       GPBridge.trackGoal("PNG_DOWNLOAD");
-    }, "image/png");
+      return true;
+    } finally {
+      exporting = false;
+    }
   }
 
   function trackMakerExit() {
@@ -651,7 +673,7 @@
       title: T("confirm.exit_title"),
       actions: [
         { label: T("confirm.save"), kind: "btn--primary", icon: "save", onClick: () => doSave().then(exitToHub) },
-        { label: T("confirm.download"), icon: "download", onClick: () => { downloadPng(); exitToHub(); } },
+        { label: T("confirm.download"), icon: "download", onClick: async () => { await downloadPng(); exitToHub(); } }, // сначала дождаться скачивания, затем выход
         { label: T("confirm.exit"), onClick: exitToHub },
       ],
     });
