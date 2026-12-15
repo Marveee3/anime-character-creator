@@ -316,8 +316,9 @@
     if (valid) applyAppearance(cfg, saved.appearance);
     renderPartTabs(cfg);
     selectPart(String(cfg.parts[0].pId));
-    const r = await render();
-    // первый кадр обязан отрисоваться — иначе уходим в хаб с тостом (enterCreator ловит throw)
+    // первый кадр: до 3 попыток (транзиентные сбои сети), затем честный отказ
+    let r = "error";
+    for (let i = 0; i < 3 && r !== true; i++) r = await render();
     if (r !== true) throw new Error("initial render failed");
   }
 
@@ -587,18 +588,45 @@
   }
 
   // ---------- действия ----------
-  function randomize() {
-    for (const part of current.config.parts) {
-      const items = part.items || [], colors = part.colors || [];
+  // Атомарная рандомизация: собираем НОВЫЙ стейт целиком (не мутируя текущий),
+  // рисуем и проверяем результат. При сбое рендера — откат на прежнее состояние
+  // и прежний кадр, персонаж не остаётся в частично изменённом виде.
+  async function randomize() {
+    const cfg = current.config;
+    const next = {};
+    for (const part of cfg.parts) {
+      // допустимые комбинации: только предметы с реальными слоями
+      // (item без layers в конфигах 2459446/29989 ничего не рисует)
+      let items = (part.items || []).filter((it) => it && it.itmId != null && it.layers && Object.keys(it.layers).length);
+      if (!items.length) items = part.items || []; // все «пустые» — берём как есть, конфиг так устроен
+      const colors = part.colors || [];
       const canRemove = part.transform && part.transform.isRmv;
-      let item;
-      if (canRemove && Math.random() < 0.15) item = null;
-      else item = items.length ? items[Math.floor(Math.random() * items.length)] : null;
-      current.state[String(part.pId)] = { itmId: item ? item.itmId : null, cId: colors.length ? colors[Math.floor(Math.random() * colors.length)].cId : null };
+      // removable-часть может быть убрана; у части без предметов нет выбора
+      if ((!items.length && !canRemove) || (canRemove && Math.random() < 0.15)) {
+        next[String(part.pId)] = { itmId: null, cId: null };
+        continue;
+      }
+      const item = items[Math.floor(Math.random() * items.length)];
+      // cId: из списка цветов части; если список пуст — null, collectLayers
+      // возьмёт первый цвет слоя (fallback в конфиге)
+      const cId = colors.length ? colors[Math.floor(Math.random() * colors.length)].cId : null;
+      next[String(part.pId)] = { itmId: item.itmId, cId };
     }
-    renderPartTabs(current.config);
+    const prev = current.state;
+    current.state = next;
+    renderPartTabs(cfg);
     selectPart(String(current.activePart));
-    render();
+    // до 2 попыток на случай транзиентного сбоя сети; затем — честный откат
+    let res = "error";
+    for (let i = 0; i < 2 && res !== true; i++) res = await render();
+    if (res !== true) {
+      // откат: прежнее состояние + прежний кадр, тост об ошибке (не молчим)
+      current.state = prev;
+      renderPartTabs(cfg);
+      selectPart(String(current.activePart));
+      await render();
+      toast(T("toast.load_error"));
+    }
   }
   function reset() {
     initState(current.config);

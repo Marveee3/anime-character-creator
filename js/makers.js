@@ -13,15 +13,23 @@
   };
   const DATA_BASE = "data"; // конфиги-манифесты локально (мелкие, в ZIP)
 
+  // Путь ассета может содержать «?», «#», пробелы (папка «1308510_點 (?» у
+  // мейкера 1382748): без кодирования «?» браузер считает началом query-строки,
+  // S3 получает обрезанный ключ и отдаёт 404 → рендер падал целиком.
+  function encodePath(p) {
+    return String(p).split("/").map(encodeURIComponent).join("/");
+  }
+
   const imgCache = new Map();
   const cfgCache = new Map();
 
   // единый путь к ассету: remote → .webp по тому же ключу, local → .png
   function assetUrl(makerId, local) {
+    const rel = encodePath(String(local).replace(/\.png$/i, ".webp"));
     if (ASSET.mode === "remote") {
-      return `${ASSET.remoteBase}/${makerId}/${String(local).replace(/\.png$/i, ".webp")}`;
+      return `${ASSET.remoteBase}/${encodeURIComponent(makerId)}/${rel}`;
     }
-    return `${ASSET.localBase}/${makerId}/${local}`;
+    return `${ASSET.localBase}/${encodePath(makerId)}/${rel}`;
   }
 
   function loadImage(url, anonymous) {
